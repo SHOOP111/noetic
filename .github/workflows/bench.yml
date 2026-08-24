@@ -1,0 +1,88 @@
+name: bench
+
+# The engine's whole value proposition is throughput, but nothing here measured
+# it. This builds the pull request and its own base on one runner, interleaves
+# the rounds so drift hits both revisions equally, and comments the result.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: bench-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ab:
+    name: A/B benchmark against the base revision
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the head revision
+        uses: actions/checkout@v4
+        with:
+          path: head
+
+      - name: Check out the base revision
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.repository.default_branch }}
+          path: base
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build both revisions
+        run: |
+          cargo build --release --manifest-path head/Cargo.toml
+          cargo build --release --manifest-path base/Cargo.toml
+
+      - name: Report the machine
+        run: |
+          nproc
+          grep -m1 'model name' /proc/cpuinfo || true
+
+      - name: Interleave three benchmark rounds per revision
+        run: |
+          FLAGS="bench --threads 2 --n 384 --reps 6 --steps 6 --decode 128"
+          KEEP='gemm |scan seq|train step|decode \('
+          for round in 1 2 3; do
+            ./head/target/release/noetic $FLAGS | grep -E "$KEEP" >> head-bench.txt
+            ./base/target/release/noetic $FLAGS | grep -E "$KEEP" >> base-bench.txt
+          done
+
+      - name: Compose the comparison
+        run: |
+          {
+            echo '## bench: this pull request vs its base'
+            echo
+            echo "Runner: $(nproc) vCPU, three interleaved rounds per revision, \`--threads 2\`."
+            echo 'Take the best round per line; shared runners are noisy at the margins.'
+            echo
+            echo '### head (this pull request)'
+            echo '```'
+            cat head-bench.txt
+            echo '```'
+            echo
+            echo '### base'
+            echo '```'
+            cat base-bench.txt
+            echo '```'
+          } > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment the numbers on the pull request
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const body = fs.readFileSync('comment.md', 'utf8');
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: context.issue.number,
+              body,
+            });
