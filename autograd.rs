@@ -14,9 +14,15 @@
 //!   training step after warm-up.
 //! * `no_grad` mode stops the tape from recording, so evaluation costs nothing
 //!   extra in memory.
+//! * Hot loops hoist the arena borrow into a length-pinned slice before they
+//!   iterate. `self.val[a][i]` inside a loop is a pointer chase plus a bounds
+//!   check per element and it blocks vectorization; `&self.val[a][..n]` pays
+//!   both once per op.
+//! * The matmul backward arms accumulate into the gradient arena with the
+//!   `_acc` kernels instead of filling a scratch buffer and adding it on.
 
-use crate::scan::{scan_adjoint, scan_chunked, scan_sequential};
-use crate::tensor::{gemm_nn, gemm_nt, gemm_tn, sigmoid};
+use crate::scan::{scan_adjoint_threaded, scan_chunked, scan_sequential};
+use crate::tensor::{gemm_nn, gemm_nn_acc, gemm_nt, gemm_nt_acc, gemm_tn_acc, sigmoid};
 
 pub type Nid = usize;
 
@@ -195,9 +201,7 @@ impl Graph {
     /// into the buffer instead of writing every element.
     fn buf_zeroed(&mut self, n: usize) -> Vec<f32> {
         let mut buffer = self.buf(n);
-        for value in buffer.iter_mut() {
-            *value = 0.0;
-        }
+        buffer.fill(0.0);
         buffer
     }
 
@@ -275,9 +279,7 @@ impl Graph {
             if self.grad[id].len() != n {
                 self.grad[id] = vec![0.0f32; n];
             } else {
-                for x in self.grad[id].iter_mut() {
-                    *x = 0.0;
-                }
+                self.grad[id].fill(0.0);
             }
         }
     }
@@ -298,8 +300,10 @@ impl Graph {
         assert_eq!(n, self.val[b].len(), "add: shape mismatch");
         assert_eq!(self.shape[a], self.shape[b], "add: shape mismatch");
         let mut out = self.buf(n);
+        let va = &self.val[a][..n];
+        let vb = &self.val[b][..n];
         for i in 0..n {
-            out[i] = self.val[a][i] + self.val[b][i];
+            out[i] = va[i] + vb[i];
         }
         let req = self.req[a] || self.req[b];
         let sh = self.shape[a].clone();
@@ -311,8 +315,10 @@ impl Graph {
         assert_eq!(n, self.val[b].len(), "sub: shape mismatch");
         assert_eq!(self.shape[a], self.shape[b], "sub: shape mismatch");
         let mut out = self.buf(n);
+        let va = &self.val[a][..n];
+        let vb = &self.val[b][..n];
         for i in 0..n {
-            out[i] = self.val[a][i] - self.val[b][i];
+            out[i] = va[i] - vb[i];
         }
         let req = self.req[a] || self.req[b];
         let sh = self.shape[a].clone();
@@ -324,8 +330,10 @@ impl Graph {
         assert_eq!(n, self.val[b].len(), "mul: shape mismatch");
         assert_eq!(self.shape[a], self.shape[b], "mul: shape mismatch");
         let mut out = self.buf(n);
+        let va = &self.val[a][..n];
+        let vb = &self.val[b][..n];
         for i in 0..n {
-            out[i] = self.val[a][i] * self.val[b][i];
+            out[i] = va[i] * vb[i];
         }
         let req = self.req[a] || self.req[b];
         let sh = self.shape[a].clone();
@@ -335,8 +343,9 @@ impl Graph {
     pub fn scale(&mut self, a: Nid, k: f32) -> Nid {
         let n = self.val[a].len();
         let mut out = self.buf(n);
+        let va = &self.val[a][..n];
         for i in 0..n {
-            out[i] = self.val[a][i] * k;
+            out[i] = va[i] * k;
         }
         let req = self.req[a];
         let sh = self.shape[a].clone();
@@ -347,8 +356,9 @@ impl Graph {
     pub fn one_minus(&mut self, a: Nid) -> Nid {
         let n = self.val[a].len();
         let mut out = self.buf(n);
+        let va = &self.val[a][..n];
         for i in 0..n {
-            out[i] = 1.0 - self.val[a][i];
+            out[i] = 1.0 - va[i];
         }
         let req = self.req[a];
         let sh = self.shape[a].clone();
@@ -363,9 +373,13 @@ impl Graph {
         assert_eq!(self.shape[x].last().copied(), Some(d), "add_row: trailing dimension mismatch");
         let rows = n / d;
         let mut out = self.buf(n);
+        let xv = &self.val[x][..n];
+        let bv = &self.val[bias][..d];
         for i in 0..rows {
+            let src = &xv[i * d..i * d + d];
+            let dst = &mut out[i * d..i * d + d];
             for j in 0..d {
-                out[i * d + j] = self.val[x][i * d + j] + self.val[bias][j];
+                dst[j] = src[j] + bv[j];
             }
         }
         let req = self.req[x] || self.req[bias];
@@ -381,9 +395,13 @@ impl Graph {
         assert_eq!(self.shape[x].last().copied(), Some(d), "mul_row: trailing dimension mismatch");
         let rows = n / d;
         let mut out = self.buf(n);
+        let xv = &self.val[x][..n];
+        let gv = &self.val[gain][..d];
         for i in 0..rows {
+            let src = &xv[i * d..i * d + d];
+            let dst = &mut out[i * d..i * d + d];
             for j in 0..d {
-                out[i * d + j] = self.val[x][i * d + j] * self.val[gain][j];
+                dst[j] = src[j] * gv[j];
             }
         }
         let req = self.req[x] || self.req[gain];
@@ -409,8 +427,9 @@ impl Graph {
     pub fn silu(&mut self, x: Nid) -> Nid {
         let n = self.val[x].len();
         let mut out = self.buf(n);
+        let xv = &self.val[x][..n];
         for i in 0..n {
-            let v = self.val[x][i];
+            let v = xv[i];
             out[i] = v * sigmoid(v);
         }
         let req = self.req[x];
@@ -421,8 +440,9 @@ impl Graph {
     pub fn gelu(&mut self, x: Nid) -> Nid {
         let n = self.val[x].len();
         let mut out = self.buf(n);
+        let xv = &self.val[x][..n];
         for i in 0..n {
-            let v = self.val[x][i];
+            let v = xv[i];
             let u = SQRT_2_OVER_PI * (v + GELU_CUBIC * v * v * v);
             out[i] = 0.5 * v * (1.0 + u.tanh());
         }
@@ -434,8 +454,9 @@ impl Graph {
     pub fn sigmoid(&mut self, x: Nid) -> Nid {
         let n = self.val[x].len();
         let mut out = self.buf(n);
+        let xv = &self.val[x][..n];
         for i in 0..n {
-            out[i] = sigmoid(self.val[x][i]);
+            out[i] = sigmoid(xv[i]);
         }
         let req = self.req[x];
         let sh = self.shape[x].clone();
@@ -445,8 +466,9 @@ impl Graph {
     pub fn tanh(&mut self, x: Nid) -> Nid {
         let n = self.val[x].len();
         let mut out = self.buf(n);
+        let xv = &self.val[x][..n];
         for i in 0..n {
-            out[i] = self.val[x][i].tanh();
+            out[i] = xv[i].tanh();
         }
         let req = self.req[x];
         let sh = self.shape[x].clone();
@@ -462,16 +484,19 @@ impl Graph {
         assert_eq!(self.val[x].len(), n, "rms_norm: bad shape");
         let mut out = self.buf(n);
         let mut scale = self.buf(rows);
+        let xv = &self.val[x][..n];
         for i in 0..rows {
+            let src = &xv[i * d..i * d + d];
             let mut ms = 0.0f32;
             for j in 0..d {
-                let v = self.val[x][i * d + j];
+                let v = src[j];
                 ms += v * v;
             }
             let r = 1.0 / (ms / (d as f32) + eps).sqrt();
             scale[i] = r;
+            let dst = &mut out[i * d..i * d + d];
             for j in 0..d {
-                out[i * d + j] = self.val[x][i * d + j] * r;
+                dst[j] = src[j] * r;
             }
         }
         let req = self.req[x];
@@ -490,10 +515,10 @@ impl Graph {
         assert_eq!(self.val[x].len(), checked_2(rows, dtot, "column slice input"), "slice_cols: bad input shape");
         let out_len = checked_2(rows, len, "column slice output");
         let mut out = self.buf(out_len);
+        let xv = &self.val[x];
         for i in 0..rows {
-            for j in 0..len {
-                out[i * len + j] = self.val[x][i * dtot + off + j];
-            }
+            let src = i * dtot + off;
+            out[i * len..i * len + len].copy_from_slice(&xv[src..src + len]);
         }
         let req = self.req[x];
         self.push(vec![rows, len], out, Op::SliceCols(x, rows, dtot, off, len), req)
@@ -505,12 +530,11 @@ impl Graph {
         let rows = ids.len();
         let vocab = self.val[table].len() / d;
         let mut out = self.buf(checked_2(rows, d, "embedding output"));
+        let tv = &self.val[table];
         for i in 0..rows {
             let t = ids[i] as usize;
             assert!(t < vocab, "embed: token out of range");
-            for j in 0..d {
-                out[i * d + j] = self.val[table][t * d + j];
-            }
+            out[i * d..i * d + d].copy_from_slice(&tv[t * d..t * d + d]);
         }
         let req = self.req[table];
         let id = self.push(vec![rows, d], out, Op::Embed(table, d), req);
@@ -556,16 +580,22 @@ impl Graph {
         assert_eq!(self.val[w].len(), checked_2(k, d, "depthwise convolution weights"), "dwconv: bad w");
         assert_eq!(self.val[bias].len(), d, "dwconv: bad bias");
         let mut out = self.buf(n);
+        let xv = &self.val[x][..n];
+        let wv = &self.val[w];
+        let bv = &self.val[bias][..d];
         for bi in 0..batch {
             let base = bi * t * d;
             for ti in 0..t {
                 let o = base + ti * d;
-                out[o..o + d].copy_from_slice(&self.val[bias][..d]);
+                out[o..o + d].copy_from_slice(bv);
                 let qmax = if ti + 1 < k { ti + 1 } else { k };
                 for q in 0..qmax {
                     let src = base + (ti - q) * d;
+                    let wr = &wv[q * d..q * d + d];
+                    let xr = &xv[src..src + d];
+                    let dst = &mut out[o..o + d];
                     for j in 0..d {
-                        out[o + j] += self.val[w][q * d + j] * self.val[x][src + j];
+                        dst[j] += wr[j] * xr[j];
                     }
                 }
             }
@@ -576,45 +606,62 @@ impl Graph {
 
     /// Mean cross-entropy over rows. `u32::MAX` targets are ignored.
     /// aux stores softmax probabilities so backward is a single subtraction.
+    ///
+    /// Under evaluation nothing needs those probabilities, and this op runs over
+    /// the largest tensor in the model, so the buffer is not materialised at all
+    /// there: the loss is a log-sum-exp either way. The arithmetic is arranged
+    /// so both paths produce the same bits.
     pub fn softmax_ce(&mut self, logits: Nid, rows: usize, vocab: usize, targets: &[u32]) -> Nid {
         assert!(vocab > 0, "softmax_ce: vocabulary must be positive");
         let elements = checked_2(rows, vocab, "softmax cross-entropy");
         assert_eq!(self.val[logits].len(), elements, "softmax_ce: bad logits");
         assert_eq!(targets.len(), rows, "softmax_ce: bad targets");
-        let mut probs = self.buf(elements);
+        let req = self.req[logits];
+        let mut probs = if req { self.buf(elements) } else { Vec::new() };
         let mut loss = 0.0f64;
         let mut cnt = 0usize;
+        let values = &self.val[logits][..elements];
         for i in 0..rows {
+            let row = &values[i * vocab..i * vocab + vocab];
             let mut mx = f32::NEG_INFINITY;
             for j in 0..vocab {
-                let v = self.val[logits][i * vocab + j];
+                let v = row[j];
                 assert!(v.is_finite(), "softmax_ce: logits must be finite");
                 if v > mx {
                     mx = v;
                 }
             }
             let mut s = 0.0f32;
-            for j in 0..vocab {
-                let e = (self.val[logits][i * vocab + j] - mx).exp();
-                probs[i * vocab + j] = e;
-                s += e;
+            if req {
+                let dst = &mut probs[i * vocab..i * vocab + vocab];
+                for j in 0..vocab {
+                    let e = (row[j] - mx).exp();
+                    dst[j] = e;
+                    s += e;
+                }
+            } else {
+                for j in 0..vocab {
+                    s += (row[j] - mx).exp();
+                }
             }
             let inv = 1.0 / s.max(1e-30);
-            for j in 0..vocab {
-                probs[i * vocab + j] *= inv;
+            if req {
+                let dst = &mut probs[i * vocab..i * vocab + vocab];
+                for j in 0..vocab {
+                    dst[j] *= inv;
+                }
             }
             let t = targets[i];
             if t != u32::MAX {
                 let ti = t as usize;
                 assert!(ti < vocab, "softmax_ce: target out of range");
-                let p = probs[i * vocab + ti].max(1e-20);
-                loss -= (p as f64).ln();
+                let p = if req { probs[i * vocab + ti] } else { (row[ti] - mx).exp() * inv };
+                loss -= (p.max(1e-20) as f64).ln();
                 cnt += 1;
             }
         }
         let denom = if cnt == 0 { 1.0f64 } else { cnt as f64 };
         let out = vec![(loss / denom) as f32];
-        let req = self.req[logits];
         let id = self.push(vec![1], out, Op::SoftmaxCe(logits, rows, vocab), req);
         if req {
             self.aux[id] = probs;
@@ -693,9 +740,10 @@ impl Graph {
     }
 
     pub fn sum(&mut self, x: Nid) -> Nid {
+        let values = &self.val[x];
         let mut s = 0.0f64;
-        for i in 0..self.val[x].len() {
-            s += self.val[x][i] as f64;
+        for i in 0..values.len() {
+            s += values[i] as f64;
         }
         let req = self.req[x];
         self.push(vec![1], vec![s as f32], Op::Sum(x), req)
@@ -866,24 +914,12 @@ impl Graph {
                 Op::MatMulNN(a, b, m, k, n) => {
                     let go = std::mem::take(&mut self.grad[id]);
                     if self.req[a] {
-                        // dA = dC @ B^T
-                        let mut t = self.buf(checked_2(m, k, "MatMulNN input gradient"));
-                        gemm_nt(&go, &self.val[b], &mut t, m, n, k, self.threads);
-                        let g = &mut self.grad[a];
-                        for i in 0..t.len() {
-                            g[i] += t[i];
-                        }
-                        self.recycle(t);
+                        // dA += dC @ B^T
+                        gemm_nt_acc(&go, &self.val[b], &mut self.grad[a], m, n, k, self.threads);
                     }
                     if self.req[b] {
-                        // dB = A^T @ dC
-                        let mut t = self.buf(checked_2(k, n, "MatMulNN weight gradient"));
-                        gemm_tn(&self.val[a], &go, &mut t, m, k, n, self.threads);
-                        let g = &mut self.grad[b];
-                        for i in 0..t.len() {
-                            g[i] += t[i];
-                        }
-                        self.recycle(t);
+                        // dB += A^T @ dC
+                        gemm_tn_acc(&self.val[a], &go, &mut self.grad[b], m, k, n, self.threads);
                     }
                     self.grad[id] = go;
                 }
@@ -891,24 +927,12 @@ impl Graph {
                 Op::MatMulNT(x, w, m, k, n) => {
                     let go = std::mem::take(&mut self.grad[id]);
                     if self.req[x] {
-                        // dX = dY @ W
-                        let mut t = self.buf(checked_2(m, k, "MatMulNT input gradient"));
-                        gemm_nn(&go, &self.val[w], &mut t, m, n, k, self.threads);
-                        let g = &mut self.grad[x];
-                        for i in 0..t.len() {
-                            g[i] += t[i];
-                        }
-                        self.recycle(t);
+                        // dX += dY @ W
+                        gemm_nn_acc(&go, &self.val[w], &mut self.grad[x], m, n, k, self.threads);
                     }
                     if self.req[w] {
-                        // dW = dY^T @ X
-                        let mut t = self.buf(checked_2(n, k, "MatMulNT weight gradient"));
-                        gemm_tn(&go, &self.val[x], &mut t, m, n, k, self.threads);
-                        let g = &mut self.grad[w];
-                        for i in 0..t.len() {
-                            g[i] += t[i];
-                        }
-                        self.recycle(t);
+                        // dW += dY^T @ X
+                        gemm_tn_acc(&go, &self.val[x], &mut self.grad[w], m, n, k, self.threads);
                     }
                     self.grad[id] = go;
                 }
@@ -1021,8 +1045,11 @@ impl Graph {
                 Op::Scan(a, b, batch, t, d) => {
                     let go = std::mem::take(&mut self.grad[id]);
                     let n = checked_3(batch, t, d, "scan adjoint");
-                    let mut c = self.buf_zeroed(n);
-                    scan_adjoint(&self.val[a], &go, &mut c, batch, t, d);
+                    // The adjoint writes every element it is given, so this does
+                    // not need to be zeroed first - that would be one more full
+                    // pass over batch*t*d.
+                    let mut c = self.buf(n);
+                    scan_adjoint_threaded(&self.val[a], &go, &mut c, batch, t, d, self.threads);
                     if self.req[b] {
                         let g = &mut self.grad[b];
                         for i in 0..n {
@@ -1044,6 +1071,9 @@ impl Graph {
                             }
                         }
                     }
+                    // This used to fall out of scope instead, so the pool lost a
+                    // buffer every step and `buf` allocated a fresh one forever.
+                    self.recycle(c);
                     self.grad[id] = go;
                 }
 
@@ -1216,6 +1246,7 @@ impl Graph {
 #[cfg(test)]
 mod invariant_tests {
     use super::*;
+    use crate::rng::Rng;
 
     #[test]
     #[should_panic(expected = "call Graph::seal_params")]
@@ -1253,6 +1284,58 @@ mod invariant_tests {
         assert_eq!(allocations[1], allocations[3], "steady-state steps must reuse pooled buffers ({:?})", allocations);
         graph.reset();
         assert!(graph.pooled_buffers() > 0, "reset must park activations in the pool instead of freeing them");
+    }
+
+    /// The recycling test above only covers elementwise ops. A tape with a scan
+    /// and a matmul has to reach a steady state too, and it did not: the scan
+    /// adjoint's temporary was dropped rather than recycled, so the pool lost a
+    /// buffer per step and every step allocated a replacement, forever.
+    #[test]
+    fn scan_and_matmul_steps_stop_allocating() {
+        let (batch, t, d) = (1usize, 8usize, 8usize);
+        let n = batch * t * d;
+        let mut graph = Graph::new(1);
+        let a = graph.param("a", vec![batch * t, d], vec![0.5f32; n], false);
+        let b = graph.param("b", vec![batch * t, d], vec![0.25f32; n], false);
+        let w = graph.param("w", vec![d, d], vec![0.1f32; d * d], true);
+        graph.seal_params();
+        let mut counts = Vec::new();
+        for _ in 0..5 {
+            graph.reset();
+            graph.zero_grad();
+            let h = graph.scan(a, b, batch, t, d);
+            let projected = graph.matmul_nn(h, w, batch * t, d, d);
+            let loss = graph.sum(projected);
+            graph.backward(loss);
+            counts.push(graph.allocation_count());
+        }
+        assert_eq!(counts[3], counts[4], "steady-state steps must stop allocating ({:?})", counts);
+    }
+
+    /// Evaluation skips the probability buffer entirely, so it has to be proven
+    /// to return the same loss as the training path that keeps it.
+    #[test]
+    fn evaluation_cross_entropy_matches_the_training_path() {
+        let (rows, vocab) = (7usize, 33usize);
+        let mut rng = Rng::new(17);
+        let logits: Vec<f32> = (0..rows * vocab).map(|_| rng.normal() * 3.0).collect();
+        let targets: Vec<u32> = (0..rows).map(|i| if i == 2 { u32::MAX } else { (i * 5 % vocab) as u32 }).collect();
+
+        let mut trained = Graph::new(1);
+        let tracked = trained.param("logits", vec![rows, vocab], logits.clone(), false);
+        trained.seal_params();
+        let trained_loss = trained.softmax_ce(tracked, rows, vocab, &targets);
+        let with_probabilities = trained.scalar(trained_loss);
+        assert!(!trained.aux[trained_loss].is_empty(), "the training path has to keep the probabilities");
+
+        let mut evaluated = Graph::new(1);
+        evaluated.no_grad = true;
+        let plain = evaluated.input(vec![rows, vocab], logits);
+        evaluated.seal_params();
+        let eval_loss = evaluated.softmax_ce(plain, rows, vocab, &targets);
+        assert!(evaluated.aux[eval_loss].is_empty(), "the evaluation path must not keep a probability buffer");
+        let without = evaluated.scalar(eval_loss);
+        assert_eq!(with_probabilities.to_bits(), without.to_bits(), "{} vs {}", with_probabilities, without);
     }
 
     #[test]

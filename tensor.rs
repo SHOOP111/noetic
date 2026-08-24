@@ -5,6 +5,10 @@
 //! is no allocator pressure inside hot loops and no unsafe code anywhere.
 //! Parallelism is `std::thread::scope` over disjoint output row-chunks:
 //! provably data-race free, no locks, no atomics.
+//!
+//! Each mode has an `_acc` twin that adds into `C` instead of overwriting it.
+//! The backward pass accumulates gradients, and `C += A*B` in one traversal is
+//! strictly less traffic than a scratch buffer plus a read-add-write pass.
 
 #[inline]
 pub fn n_threads_default() -> usize {
@@ -18,6 +22,11 @@ pub fn n_threads_default() -> usize {
 // small kernels on the caller thread and only split work when each worker has
 // enough multiply-adds to amortize that cost.
 const MIN_WORK_PER_THREAD: usize = 128 * 1024;
+
+// Row-block height for the transposed kernel. The reduction axis streams past
+// a `TN_BLOCK x n` tile of C, so the tile is what has to stay cache-resident;
+// 32 rows keeps it inside L1 for every shape this engine builds.
+const TN_BLOCK: usize = 32;
 
 pub fn worker_count(requested: usize, jobs: usize, total_work: usize) -> usize {
     if jobs < 2 || total_work < MIN_WORK_PER_THREAD {
@@ -36,6 +45,15 @@ fn checked_product(left: usize, right: usize, what: &str) -> usize {
 // C[m,n] = A[m,k] * B[k,n]
 // ---------------------------------------------------------------------------
 pub fn gemm_nn(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize, threads: usize) {
+    gemm_nn_into(a, b, c, m, k, n, threads, false);
+}
+
+/// `C += A[m,k] * B[k,n]`. Same traversal, no scratch buffer.
+pub fn gemm_nn_acc(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize, threads: usize) {
+    gemm_nn_into(a, b, c, m, k, n, threads, true);
+}
+
+fn gemm_nn_into(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize, threads: usize, accumulate: bool) {
     assert_eq!(a.len(), checked_product(m, k, "gemm_nn A"), "gemm_nn: bad A");
     assert_eq!(b.len(), checked_product(k, n, "gemm_nn B"), "gemm_nn: bad B");
     assert_eq!(c.len(), checked_product(m, n, "gemm_nn C"), "gemm_nn: bad C");
@@ -45,7 +63,7 @@ pub fn gemm_nn(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize
     let work = m.saturating_mul(k).saturating_mul(n);
     let nt = worker_count(threads, m, work);
     if nt == 1 {
-        kern_nn(a, b, c, 0, m, k, n);
+        kern_nn(a, b, c, 0, m, k, n, accumulate);
         return;
     }
     let rows = 1 + (m - 1) / nt;
@@ -54,17 +72,17 @@ pub fn gemm_nn(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize
         for (ci, chunk) in c.chunks_mut(chunk_len).enumerate() {
             let r0 = ci * rows;
             let cnt = chunk.len() / n;
-            s.spawn(move || kern_nn(a, b, chunk, r0, cnt, k, n));
+            s.spawn(move || kern_nn(a, b, chunk, r0, cnt, k, n, accumulate));
         }
     });
 }
 
-fn kern_nn(a: &[f32], b: &[f32], c: &mut [f32], r0: usize, rows: usize, k: usize, n: usize) {
+fn kern_nn(a: &[f32], b: &[f32], c: &mut [f32], r0: usize, rows: usize, k: usize, n: usize, accumulate: bool) {
     for i in 0..rows {
         let ar = &a[(r0 + i) * k..(r0 + i) * k + k];
         let cr = &mut c[i * n..i * n + n];
-        for x in cr.iter_mut() {
-            *x = 0.0;
+        if !accumulate {
+            cr.fill(0.0);
         }
         let mut p = 0usize;
         // 4-way unroll over the reduction axis: 4 independent FMA chains,
@@ -99,6 +117,16 @@ fn kern_nn(a: &[f32], b: &[f32], c: &mut [f32], r0: usize, rows: usize, k: usize
 // layers actually want: both operands are read contiguously)
 // ---------------------------------------------------------------------------
 pub fn gemm_nt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize, threads: usize) {
+    gemm_nt_into(a, b, c, m, k, n, threads, false);
+}
+
+/// `C += A[m,k] * B[n,k]^T`. Each output is one dot product, so this lands on
+/// exactly the bits a scratch buffer plus a second addition pass would.
+pub fn gemm_nt_acc(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize, threads: usize) {
+    gemm_nt_into(a, b, c, m, k, n, threads, true);
+}
+
+fn gemm_nt_into(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize, threads: usize, accumulate: bool) {
     assert_eq!(a.len(), checked_product(m, k, "gemm_nt A"), "gemm_nt: bad A");
     assert_eq!(b.len(), checked_product(n, k, "gemm_nt B"), "gemm_nt: bad B");
     assert_eq!(c.len(), checked_product(m, n, "gemm_nt C"), "gemm_nt: bad C");
@@ -108,7 +136,7 @@ pub fn gemm_nt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize
     let work = m.saturating_mul(k).saturating_mul(n);
     let nt = worker_count(threads, m, work);
     if nt == 1 {
-        kern_nt(a, b, c, 0, m, k, n);
+        kern_nt(a, b, c, 0, m, k, n, accumulate);
         return;
     }
     let rows = 1 + (m - 1) / nt;
@@ -117,12 +145,12 @@ pub fn gemm_nt(a: &[f32], b: &[f32], c: &mut [f32], m: usize, k: usize, n: usize
         for (ci, chunk) in c.chunks_mut(chunk_len).enumerate() {
             let r0 = ci * rows;
             let cnt = chunk.len() / n;
-            s.spawn(move || kern_nt(a, b, chunk, r0, cnt, k, n));
+            s.spawn(move || kern_nt(a, b, chunk, r0, cnt, k, n, accumulate));
         }
     });
 }
 
-fn kern_nt(a: &[f32], b: &[f32], c: &mut [f32], r0: usize, rows: usize, k: usize, n: usize) {
+fn kern_nt(a: &[f32], b: &[f32], c: &mut [f32], r0: usize, rows: usize, k: usize, n: usize, accumulate: bool) {
     for i in 0..rows {
         let ar = &a[(r0 + i) * k..(r0 + i) * k + k];
         let cr = &mut c[i * n..i * n + n];
@@ -145,7 +173,11 @@ fn kern_nt(a: &[f32], b: &[f32], c: &mut [f32], r0: usize, rows: usize, k: usize
                 s += ar[p] * br[p];
                 p += 1;
             }
-            cr[j] = s;
+            if accumulate {
+                cr[j] += s;
+            } else {
+                cr[j] = s;
+            }
         }
     }
 }
@@ -154,6 +186,15 @@ fn kern_nt(a: &[f32], b: &[f32], c: &mut [f32], r0: usize, rows: usize, k: usize
 // C[m,n] = A[p,m]^T * B[p,n]   (the weight-gradient shape)
 // ---------------------------------------------------------------------------
 pub fn gemm_tn(a: &[f32], b: &[f32], c: &mut [f32], p: usize, m: usize, n: usize, threads: usize) {
+    gemm_tn_into(a, b, c, p, m, n, threads, false);
+}
+
+/// `C += A[p,m]^T * B[p,n]`, the weight-gradient accumulation in one pass.
+pub fn gemm_tn_acc(a: &[f32], b: &[f32], c: &mut [f32], p: usize, m: usize, n: usize, threads: usize) {
+    gemm_tn_into(a, b, c, p, m, n, threads, true);
+}
+
+fn gemm_tn_into(a: &[f32], b: &[f32], c: &mut [f32], p: usize, m: usize, n: usize, threads: usize, accumulate: bool) {
     assert_eq!(a.len(), checked_product(p, m, "gemm_tn A"), "gemm_tn: bad A");
     assert_eq!(b.len(), checked_product(p, n, "gemm_tn B"), "gemm_tn: bad B");
     assert_eq!(c.len(), checked_product(m, n, "gemm_tn C"), "gemm_tn: bad C");
@@ -163,7 +204,7 @@ pub fn gemm_tn(a: &[f32], b: &[f32], c: &mut [f32], p: usize, m: usize, n: usize
     let work = p.saturating_mul(m).saturating_mul(n);
     let nt = worker_count(threads, m, work);
     if nt == 1 {
-        kern_tn(a, b, c, 0, m, p, m, n);
+        kern_tn(a, b, c, 0, m, p, m, n, accumulate);
         return;
     }
     let rows = 1 + (m - 1) / nt;
@@ -172,28 +213,48 @@ pub fn gemm_tn(a: &[f32], b: &[f32], c: &mut [f32], p: usize, m: usize, n: usize
         for (ci, chunk) in c.chunks_mut(chunk_len).enumerate() {
             let r0 = ci * rows;
             let cnt = chunk.len() / n;
-            s.spawn(move || kern_tn(a, b, chunk, r0, cnt, p, m, n));
+            s.spawn(move || kern_tn(a, b, chunk, r0, cnt, p, m, n, accumulate));
         }
     });
 }
 
-fn kern_tn(a: &[f32], b: &[f32], c: &mut [f32], r0: usize, rows: usize, p: usize, m: usize, n: usize) {
-    for i in 0..rows {
-        let ii = r0 + i;
-        let cr = &mut c[i * n..i * n + n];
-        for x in cr.iter_mut() {
-            *x = 0.0;
+// A[p,m] is stored with the reduction axis outermost, so the transposed
+// product cannot read A along a row. Walking one output row at a time (the
+// obvious loop order) therefore reads A with stride m - one useful float per
+// cache line - and streams the whole of B once *per output row*: m*p*n floats
+// of traffic for m*p*n multiply-adds.
+//
+// So block the output rows instead. For each block, the reduction axis is the
+// outer loop: A is read contiguously (`block` neighbours at a time), each row
+// of B is read once for the whole block, and the `block x n` tile of C stays
+// cache-resident across the reduction. Traffic drops to (rows/block)*p*n for B
+// and p*rows for A.
+//
+// Every output still sums its p terms in ascending q, so this is bit-identical
+// to the row-at-a-time order it replaces.
+fn kern_tn(a: &[f32], b: &[f32], c: &mut [f32], r0: usize, rows: usize, p: usize, m: usize, n: usize, accumulate: bool) {
+    let mut i0 = 0usize;
+    while i0 < rows {
+        let block = TN_BLOCK.min(rows - i0);
+        if !accumulate {
+            c[i0 * n..(i0 + block) * n].fill(0.0);
         }
         for q in 0..p {
-            let av = a[q * m + ii];
-            if av == 0.0 {
-                continue;
-            }
+            let abase = q * m + r0 + i0;
+            let ar = &a[abase..abase + block];
             let br = &b[q * n..q * n + n];
-            for j in 0..n {
-                cr[j] += av * br[j];
+            for i in 0..block {
+                let av = ar[i];
+                if av == 0.0 {
+                    continue;
+                }
+                let cr = &mut c[(i0 + i) * n..(i0 + i) * n + n];
+                for j in 0..n {
+                    cr[j] += av * br[j];
+                }
             }
         }
+        i0 += block;
     }
 }
 
@@ -367,6 +428,7 @@ pub fn argmax(x: &[f32]) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rng::Rng;
 
     #[test]
     fn softmax_handles_non_finite_inputs_deterministically() {
@@ -385,5 +447,72 @@ mod tests {
     fn small_kernels_stay_on_the_caller_thread() {
         assert_eq!(worker_count(64, 64, MIN_WORK_PER_THREAD - 1), 1);
         assert_eq!(worker_count(8, 8, MIN_WORK_PER_THREAD * 8), 8);
+    }
+
+    /// The transposed kernel blocks the output rows so the C tile survives the
+    /// reduction. That reorders memory, not arithmetic: every output still sums
+    /// its `p` terms in ascending `q`, so it must be *bit*-identical to the
+    /// straight-line reference - for shapes that do not divide by the block
+    /// height, and for every thread count.
+    #[test]
+    fn blocked_transposed_gemm_is_bit_identical_to_the_reference() {
+        let mut rng = Rng::new(4242);
+        for (p, m, n, threads) in [(1usize, 1usize, 1usize, 1usize), (5, 33, 7, 3), (129, 64, 5, 4), (17, 96, 128, 8)] {
+            let a: Vec<f32> = (0..p * m).map(|_| rng.normal()).collect();
+            let b: Vec<f32> = (0..p * n).map(|_| rng.normal()).collect();
+            let mut expected = vec![0.0f32; m * n];
+            for i in 0..m {
+                for j in 0..n {
+                    let mut s = 0.0f32;
+                    for q in 0..p {
+                        s += a[q * m + i] * b[q * n + j];
+                    }
+                    expected[i * n + j] = s;
+                }
+            }
+            let mut actual = vec![0.0f32; m * n];
+            gemm_tn(&a, &b, &mut actual, p, m, n, threads);
+            for i in 0..m * n {
+                assert_eq!(actual[i].to_bits(), expected[i].to_bits(), "p{} m{} n{} threads{} at {}", p, m, n, threads, i);
+            }
+        }
+    }
+
+    /// The accumulating kernels must land where a scratch buffer plus a second
+    /// addition pass would: exactly, for the dot-product mode, and within f32
+    /// noise for the two modes whose accumulator now starts from C.
+    #[test]
+    fn accumulating_gemms_add_into_their_destination() {
+        let mut rng = Rng::new(7);
+        let (m, k, n) = (12usize, 9usize, 7usize);
+        let a: Vec<f32> = (0..m * k).map(|_| rng.normal()).collect();
+        let b_nn: Vec<f32> = (0..k * n).map(|_| rng.normal()).collect();
+        let b_nt: Vec<f32> = (0..n * k).map(|_| rng.normal()).collect();
+        let a_tn: Vec<f32> = (0..k * m).map(|_| rng.normal()).collect();
+        let base: Vec<f32> = (0..m * n).map(|_| rng.normal()).collect();
+
+        let mut fresh = vec![0.0f32; m * n];
+        gemm_nt(&a, &b_nt, &mut fresh, m, k, n, 1);
+        let mut acc = base.clone();
+        gemm_nt_acc(&a, &b_nt, &mut acc, m, k, n, 1);
+        for i in 0..m * n {
+            assert_eq!(acc[i].to_bits(), (base[i] + fresh[i]).to_bits(), "nt accumulate drifted at {}", i);
+        }
+
+        let mut fresh = vec![0.0f32; m * n];
+        gemm_nn(&a, &b_nn, &mut fresh, m, k, n, 1);
+        let mut acc = base.clone();
+        gemm_nn_acc(&a, &b_nn, &mut acc, m, k, n, 1);
+        for i in 0..m * n {
+            assert!((acc[i] - (base[i] + fresh[i])).abs() < 1e-5, "nn accumulate drifted at {}", i);
+        }
+
+        let mut fresh = vec![0.0f32; m * n];
+        gemm_tn(&a_tn, &b_nn, &mut fresh, k, m, n, 1);
+        let mut acc = base.clone();
+        gemm_tn_acc(&a_tn, &b_nn, &mut acc, k, m, n, 1);
+        for i in 0..m * n {
+            assert!((acc[i] - (base[i] + fresh[i])).abs() < 1e-5, "tn accumulate drifted at {}", i);
+        }
     }
 }

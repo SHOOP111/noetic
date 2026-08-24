@@ -16,6 +16,10 @@
 //! * `scan_chunked` - 1.33x the traffic, depth O(T/threads + threads), threaded
 //!   across *time*. For few long sequences; measure, both are memory-bound.
 //!
+//! The adjoint (`scan_adjoint_threaded`) is threaded across the batch axis like
+//! the sequential forward kernel: each sequence carries its own state, so the
+//! result does not depend on the worker count.
+//!
 //! Layout everywhere: index(b, t, j) = (b * T + t) * D + j, so the innermost
 //! axis is contiguous and the per-timestep update is a straight vector op.
 
@@ -224,7 +228,7 @@ pub fn scan_chunked(a: &[f32], b: &[f32], h: &mut [f32], batch: usize, t: usize,
     }
 }
 
-/// Reverse-mode gradient of the recurrence.
+/// Reverse-mode gradient of the recurrence, on the caller's thread.
 ///
 /// Forward:  h_t = a_t h_{t-1} + b_t
 /// Adjoint:  c_t = g_t + a_{t+1} c_{t+1}      (c_{T} = 0)
@@ -232,28 +236,54 @@ pub fn scan_chunked(a: &[f32], b: &[f32], h: &mut [f32], batch: usize, t: usize,
 ///           dL/da_t = c_t * h_{t-1}          (h_{-1} = 0)
 ///
 /// `c` is filled with the adjoint stream; callers scatter it into a/b grads.
-pub fn scan_adjoint(a: &[f32], g: &[f32], c: &mut [f32], batch: usize, t: usize, d: usize) {
+pub fn scan_adjoint(a: &[f32], grad: &[f32], c: &mut [f32], batch: usize, t: usize, d: usize) {
+    scan_adjoint_threaded(a, grad, c, batch, t, d, 1);
+}
+
+/// The same adjoint, spread across the batch axis.
+///
+/// The backward pass used to run this reduction on one core while the forward
+/// scan used every core. Sequences do not interact - each one carries its own
+/// state - so this is bit-identical for any `threads`, which the tests assert.
+pub fn scan_adjoint_threaded(a: &[f32], grad: &[f32], c: &mut [f32], batch: usize, t: usize, d: usize, threads: usize) {
     let n = scan_len(batch, t, d);
     assert_eq!(a.len(), n, "scan adjoint: bad a");
-    assert_eq!(g.len(), n, "scan adjoint: bad output gradient");
+    assert_eq!(grad.len(), n, "scan adjoint: bad output gradient");
     assert_eq!(c.len(), n, "scan adjoint: bad destination");
     if n == 0 {
         return;
     }
+    let nt = worker_count(threads, batch, n);
+    if nt == 1 {
+        kern_adjoint(a, grad, c, 0, batch, t, d);
+        return;
+    }
+    let per = 1 + (batch - 1) / nt;
+    let chunk_len = per.checked_mul(t).and_then(|value| value.checked_mul(d)).expect("scan chunk dimensions overflow");
+    std::thread::scope(|s| {
+        for (ci, chunk) in c.chunks_mut(chunk_len).enumerate() {
+            let b0 = ci * per;
+            let cnt = chunk.len() / (t * d);
+            s.spawn(move || kern_adjoint(a, grad, chunk, b0, cnt, t, d));
+        }
+    });
+}
+
+fn kern_adjoint(a: &[f32], grad: &[f32], c: &mut [f32], b0: usize, batch: usize, t: usize, d: usize) {
     let mut carry = vec![0.0f32; d];
     for bi in 0..batch {
-        let base = bi * t * d;
-        for x in carry.iter_mut() {
-            *x = 0.0;
-        }
+        let gbase = (b0 + bi) * t * d;
+        let lbase = bi * t * d;
+        carry.fill(0.0);
         let mut ti = t;
         while ti > 0 {
             ti -= 1;
-            let idx = base + ti * d;
+            let source = gbase + ti * d;
+            let target = lbase + ti * d;
             for j in 0..d {
-                let cv = g[idx + j] + carry[j];
-                c[idx + j] = cv;
-                carry[j] = a[idx + j] * cv;
+                let cv = grad[source + j] + carry[j];
+                c[target + j] = cv;
+                carry[j] = a[source + j] * cv;
             }
         }
     }
@@ -311,6 +341,25 @@ mod tests {
                     let actual = c[(bi * t + ti) * d + j];
                     assert!((expected - actual).abs() < 1e-4, "b{} t{} j{}: {} vs {}", bi, ti, j, expected, actual);
                 }
+            }
+        }
+    }
+
+    /// Threading the adjoint must not move a single bit, including for a batch
+    /// that does not divide by the worker count.
+    #[test]
+    fn threaded_adjoint_matches_the_serial_kernel() {
+        let mut rng = Rng::new(31);
+        for (batch, t, d, threads) in [(1usize, 1usize, 1usize, 4usize), (3, 7, 5, 3), (8, 512, 32, 4), (5, 64, 1, 8)] {
+            let n = batch * t * d;
+            let a: Vec<f32> = (0..n).map(|_| rng.f32_unit()).collect();
+            let grad: Vec<f32> = (0..n).map(|_| rng.normal()).collect();
+            let mut serial = vec![0.0f32; n];
+            let mut threaded = vec![0.0f32; n];
+            scan_adjoint(&a, &grad, &mut serial, batch, t, d);
+            scan_adjoint_threaded(&a, &grad, &mut threaded, batch, t, d, threads);
+            for i in 0..n {
+                assert_eq!(serial[i].to_bits(), threaded[i].to_bits(), "b{} t{} d{} thr{} at {}", batch, t, d, threads, i);
             }
         }
     }
